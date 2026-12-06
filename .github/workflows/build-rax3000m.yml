@@ -1,20 +1,20 @@
-name: Build ImmortalWrt RAX3000M (24.10 / opkg)
+name: Build ImmortalWrt RAX3000M (opkg)
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "ImmortalWrt 版本号；auto = 自动选 24.10 系列里最新且带 filogic ImageBuilder 的版本"
+        description: "ImmortalWrt 版本号；auto = 24.10 系列最新；auto:23.05 = 23.05 系列最新；也可手填如 23.05.4"
         default: "auto"
         required: true
       profile:
-        description: "设备 profile（NAND 版 cmcc_rax3000m；eMMC 版 cmcc_rax3000m-emmc）"
+        description: "设备 profile：NAND 版用 cmcc_rax3000m；eMMC 版名字随版本而异（24.10.7 里是 cmcc_rax3000me），以运行摘要里的 profile 列表为准"
         default: "cmcc_rax3000m"
         required: true
       embed_core:
-        description: "把 Clash(mihomo) 内核直接打进固件（OpenClash 用）"
+        description: "把 Clash(mihomo) 内核直接打进固件（体积会增大，默认关闭）"
         type: boolean
-        default: true
+        default: false
       extra_feeds:
         description: "可选：额外 opkg 源，格式 名字=地址，空格分隔（地址指向含 Packages.gz 的目录）"
         default: ""
@@ -37,7 +37,7 @@ env:
     e2fsprogs f2fsck mkf2fs
     mt7981-wo-firmware
 
-  # 点名的插件：哪个源里都没有，会在摘要里明确告诉你，不会悄悄丢掉
+  # 点名的插件（含为后装 OpenClash 预装的依赖）：哪个源里都没有，会在摘要里明确告诉你，不会悄悄丢掉
   WANT_PKGS: >-
     luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn vlmcsd
     zerotier luci-app-zerotier luci-i18n-zerotier-zh-cn
@@ -45,7 +45,8 @@ env:
     luci-app-quickstart luci-i18n-quickstart-zh-cn quickstart
     luci-app-store luci-i18n-store-zh-cn
     luci-app-passwall luci-i18n-passwall-zh-cn
-    luci-app-openclash luci-i18n-openclash-zh-cn
+    bash dnsmasq-full ip-full coreutils-nohup libcap libcap-bin
+    ruby ruby-yaml kmod-inet-diag luci-compat
 
 jobs:
   build:
@@ -61,8 +62,11 @@ jobs:
           VER: ${{ inputs.version }}
         run: |
           ROOT="https://downloads.immortalwrt.org/releases"
+          SERIES=24.10
+          case "$VER" in auto:*) SERIES="${VER#auto:}"; VER=auto ;; esac
+          SER_RE=$(echo "$SERIES" | sed 's/\./\\./g')
           if [ "$VER" = "auto" ]; then
-            for v in $(curl -fsSL "$ROOT/" | grep -oE '24\.10\.[0-9]+' | sort -uV | tac); do
+            for v in $(curl -fsSL "$ROOT/" | grep -oE "${SER_RE}\.[0-9]+" | sort -uV | tac); do
               if curl -fsSL "$ROOT/$v/targets/mediatek/filogic/" | grep -q 'immortalwrt-imagebuilder'; then VER="$v"; break; fi
             done
           fi

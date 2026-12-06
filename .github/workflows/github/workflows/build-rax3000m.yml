@@ -1,10 +1,10 @@
-name: Build ImmortalWrt RAX3000M (24.10 / opkg)
+name: Build ImmortalWrt RAX3000M (23.05 / opkg)
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "ImmortalWrt 版本号；auto = 自动选 24.10 系列里最新且带 filogic ImageBuilder 的版本"
+        description: "ImmortalWrt 版本号；auto:23.05"
         default: "auto"
         required: true
       profile:

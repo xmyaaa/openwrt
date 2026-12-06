@@ -4,17 +4,28 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "ImmortalWrt 版本号；auto:23.05"
-        default: "auto"
+        description: "ImmortalWrt 版本号；auto = 24.10 系列最新；auto:23.05 = 23.05 系列最新；也可手填如 23.05.4"
+        default: "23.05.7"
         required: true
       profile:
-        description: "设备 profile：NAND 版用 cmcc_rax3000m；eMMC 版名字随版本而异（24.10.7 里是 cmcc_rax3000me），以运行摘要里的 profile 列表为准"
-        default: "cmcc_rax3000m"
+        description: "设备 profile：旧布局(kernel/rootfs 卷，产出 .bin) 用 cmcc_rax3000m-nand-ubootmod（23.05 系列）；新布局(产出 .itb) 用 cmcc_rax3000m。具体以运行摘要里的 profile 列表为准"
+        default: "cmcc_rax3000m-nand-ubootmod"
         required: true
       embed_core:
         description: "把 Clash(mihomo) 内核直接打进固件（体积会增大，默认关闭）"
         type: boolean
         default: false
+      openclash_deps:
+        description: "预装 OpenClash 的依赖（含 ruby，体积较大，默认不装）"
+        type: boolean
+        default: false
+      passwall_source:
+        description: "用 Openwrt-Passwall/openwrt-passwall 最新源码，在 SDK 里编译 luci-app-passwall 并打进固件（失败会自动回退为源里的版本）"
+        type: boolean
+        default: true
+      passwall_ref:
+        description: "passwall 源码的分支或标签"
+        default: "main"
       extra_feeds:
         description: "可选：额外 opkg 源，格式 名字=地址，空格分隔（地址指向含 Packages.gz 的目录）"
         default: ""
@@ -38,13 +49,17 @@ env:
     mt7981-wo-firmware
 
   # 点名的插件（含为后装 OpenClash 预装的依赖）：哪个源里都没有，会在摘要里明确告诉你，不会悄悄丢掉
-  WANT_PKGS: >-
+  WANT_BASE: >-
     luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn vlmcsd
     zerotier luci-app-zerotier luci-i18n-zerotier-zh-cn
     luci-app-ddnsto luci-i18n-ddnsto-zh-cn ddnsto
     luci-app-quickstart luci-i18n-quickstart-zh-cn quickstart
     luci-app-store luci-i18n-store-zh-cn
     luci-app-passwall luci-i18n-passwall-zh-cn
+    luci-proto-ipv6 odhcp6c odhcpd-ipv6only
+
+  # 为以后手动安装 OpenClash 预装的依赖（ruby 体积较大，默认不装；运行时勾选 openclash_deps 才加入）
+  OC_DEPS: >-
     bash dnsmasq-full ip-full coreutils-nohup libcap libcap-bin
     ruby ruby-yaml kmod-inet-diag luci-compat
 
@@ -93,11 +108,44 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           grep -q "^${PROFILE}:" info.txt || { echo "::error::profile ${PROFILE} 不存在，见上面列表"; exit 1; }
 
+      - name: 用最新源码编译 luci-app-passwall（SDK）
+        id: pwsrc
+        if: ${{ inputs.passwall_source }}
+        continue-on-error: true
+        env:
+          PW_REF: ${{ inputs.passwall_ref }}
+        run: |
+          set -e
+          BASE="https://downloads.immortalwrt.org/releases/${RESOLVED_VER}/targets/mediatek/filogic"
+          FILE=$(curl -fsSL "$BASE/" | grep -oE 'immortalwrt-sdk-[A-Za-z0-9._+-]+\.tar\.(zst|xz)' | head -n1)
+          test -n "$FILE" || { echo "::error::找不到 SDK"; exit 1; }
+          wget -q "$BASE/$FILE"
+          tar -xf "$FILE"
+          rm -f "$FILE"
+          mv immortalwrt-sdk-*/ sdk
+          cd sdk
+          git clone --depth 1 --branch "$PW_REF" https://github.com/Openwrt-Passwall/openwrt-passwall package/passwall
+          PW_COMMIT=$(git -C package/passwall rev-parse --short HEAD)
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a -p luci
+          # 避免和 luci 源里自带的 luci-app-passwall 重复
+          rm -rf package/feeds/luci/luci-app-passwall
+          make defconfig
+          make package/passwall/luci-app-passwall/compile V=s -j"$(nproc)"
+          mkdir -p ../ib/packages
+          find bin -type f \( -name 'luci-app-passwall_*.ipk' -o -name 'luci-i18n-passwall-*.ipk' \) -exec cp -v {} ../ib/packages/ \;
+          ls ../ib/packages | grep -q 'luci-app-passwall_' || { echo "::error::没有产出 luci-app-passwall 的 ipk"; exit 1; }
+          (cd ../ib && make package_index)
+          echo "pw_ok=1" >> "$GITHUB_OUTPUT"
+          echo "pw_info=源码编译：$PW_REF @ $PW_COMMIT" >> "$GITHUB_OUTPUT"
+
       - name: 检查每个包是否可用，缺口才补第三方源
         id: feeds
         working-directory: ib
         env:
           EXTRA_FEEDS: ${{ inputs.extra_feeds }}
+          WANT_PKGS: ${{ env.WANT_BASE }} ${{ inputs.openclash_deps && env.OC_DEPS || '' }}
+          FORCE_GROUPS: ${{ steps.pwsrc.outputs.pw_ok == '1' && 'passwall' || '' }}
         run: |
           REL="$(echo "$RESOLVED_VER" | cut -d. -f1-2)"
           SF="https://master.dl.sourceforge.net/project/openwrt-passwall-build/releases/packages-${REL}/${ARCH}"
@@ -163,7 +211,8 @@ jobs:
                   groups.setdefault(n.split('_')[0], []).append((n, u))
           for g, feeds in groups.items():
               missing = [p for p in want if p not in avail]
-              if not missing:
+              force = g in os.environ.get('FORCE_GROUPS', '').split()
+              if not missing and not force:
                   for n, u in feeds:
                       report.append('| %s | 跳过（自带源已满足）|' % n)
                   continue
@@ -172,9 +221,12 @@ jobs:
                   ps = probe(n, u)
                   if ps is not None:
                       got.append((n, u, ps))
-              if any(p in ps for _, _, ps in got for p in missing):
+              if force or any(p in ps for _, _, ps in got for p in missing):
                   for n, u, ps in got:
-                      add(n, u, ps, '补缺口')
+                      if force and n in ('passwall_luci', 'passwall2'):
+                          report.append('| %s | 跳过（避免覆盖源码编译的 luci-app-passwall）|' % n)
+                          continue
+                      add(n, u, ps, '补缺口' if not force else '源码版 passwall 需要其依赖')
               else:
                   for n, u, ps in got:
                       report.append('| %s | 可用，但没有缺的包，未加入 |' % n)
@@ -232,10 +284,23 @@ jobs:
         env:
           PROFILE: ${{ inputs.profile }}
           WANT_OK: ${{ steps.feeds.outputs.build_pkgs }}
+          PW_SRC_OK: ${{ steps.pwsrc.outputs.pw_ok }}
         run: |
+          set -o pipefail
           mkdir -p files
           # passwall 需要 dnsmasq-full，替换默认 dnsmasq
-          make image PROFILE="$PROFILE" PACKAGES="-dnsmasq dnsmasq-full $CORE_PKGS $WANT_OK" FILES=files 2>&1 | tee build.log
+          build() { make image PROFILE="$PROFILE" PACKAGES="-dnsmasq dnsmasq-full $CORE_PKGS $WANT_OK" FILES=files 2>&1 | tee "$1"; }
+          if ! build build.log; then
+            if [ "$PW_SRC_OK" = "1" ]; then
+              echo "::warning::带源码版 passwall 的编译失败，回退为源里的 passwall 重试"
+              rm -f packages/luci-app-passwall_*.ipk packages/luci-i18n-passwall-*.ipk
+              make package_index
+              echo "PW_FALLBACK=1" >> "$GITHUB_ENV"
+              build build-fallback.log
+            else
+              exit 1
+            fi
+          fi
 
       - name: 校验产物与包清单
         working-directory: ib
@@ -244,6 +309,7 @@ jobs:
           WANT_OK: ${{ steps.feeds.outputs.build_pkgs }}
           WANT_MISSING: ${{ steps.feeds.outputs.missing_want }}
           CORE_OK: ${{ steps.core.outputs.core_ok }}
+          PW_INFO: ${{ steps.pwsrc.outputs.pw_info }}
         run: |
           OUT=bin/targets/mediatek/filogic
           ls -lh $OUT
@@ -257,6 +323,9 @@ jobs:
             echo
             echo "### 点名插件：已写进固件（含版本号）"
             for p in $WANT_OK; do grep "^$p - " "$MAN" | sed 's/^/- /'; done
+            echo
+            echo "### passwall 来源"
+            if [ "${PW_FALLBACK:-}" = "1" ]; then echo "**源码版编译或打包失败，已回退为源里的版本**"; else echo "${PW_INFO:-使用源里的版本（未启用或源码编译失败）}"; fi
             echo
             echo "### Clash 内核"
             echo "${CORE_OK:-**未嵌入**（下载失败或已关闭），需刷机后在 OpenClash 里更新内核}"
@@ -275,6 +344,7 @@ jobs:
           path: |
             ib/bin/targets/mediatek/filogic/*
             ib/build.log
+            ib/build-fallback.log
             ib/info.txt
             ib/feeds-report.md
             ib/final-report.md

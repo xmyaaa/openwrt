@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "ImmortalWrt 版本号；auto:23.05"
+        description: "ImmortalWrt 版本号；auto = 24.10 系列最新；auto:23.05 = 23.05 系列最新；也可手填如 23.05.4"
         default: "auto"
         required: true
       profile:

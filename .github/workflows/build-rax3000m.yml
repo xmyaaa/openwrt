@@ -100,7 +100,7 @@ jobs:
         run: |
           OUT=bin/targets/mediatek/filogic
           ls -lh $OUT
-          IMG=$(ls $OUT/*-${PROFILE}-squashfs-sysupgrade.bin)
+          IMG=$(ls $OUT/*-${PROFILE}-squashfs-sysupgrade.*)
           test -s "$IMG"
           (cd $OUT && sha256sum "$(basename "$IMG")" | tee image.sha256)
           MAN=$(ls $OUT/*.manifest | head -n1)
